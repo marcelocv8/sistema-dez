@@ -7,12 +7,10 @@ use App\Enums\Modality;
 use App\Enums\PriceStatus;
 use App\Enums\ProcedureType;
 use App\Models\Agreement;
-use App\Models\Appointment;
 use App\Models\CatalogLink;
 use App\Models\Procedure;
 use App\Models\ProcedurePrice;
 use App\Models\Professional;
-use App\Models\ScheduleConflict;
 use App\Models\ScheduleWindow;
 use App\Models\ServiceOffering;
 use App\Models\Unit;
@@ -23,13 +21,15 @@ use Throwable;
 
 class ImportStgGrade extends Command
 {
+    /** @var list<string> agendas que tiveram mais de um médico nos atendimentos */
+    private array $agendaConflicts = [];
+
     protected $signature = 'stg:import-grade
         {--source= : Diretório da extração (padrão: STG_IMPORT_PATH)}
         {--procedure= : legacy_id ou nome do procedimento de consulta das ofertas; sem ele, lista candidatos}
         {--agreement= : legacy_id ou nome do convênio (padrão: o convênio padrão)}
         {--unit= : legacy_id ou nome da unidade (padrão: a única unidade operacional)}
         {--online : Habilita as ofertas no agendamento online (padrão: somente interno)}
-        {--prune-nicknames : (OBSOLETO — prefira stg:merge-nickname-doctors) remove os apelidos e a agenda deles; usar só depois de o mapa agenda→médico estar confiável, senão perde janelas (ver docs §20.6)}
         {--dry-run : Simula e desfaz a transação}
         {--commit : Confirma o seed}';
 
@@ -224,7 +224,7 @@ class ImportStgGrade extends Command
                     'without_price' => $withoutPrice,
                     'vinculados_por_agenda' => $linkedByAgenda,
                     'vinculados_por_nome' => $linkedByName,
-                    ...$this->pruneNicknames(),
+                    'agendas_com_conflito_medico' => $this->agendaConflicts,
                 ];
             })();
 
@@ -366,63 +366,53 @@ class ImportStgGrade extends Command
             ->distinct()
             ->get();
 
-        $map = [];
+        return $this->buildAgendaDoctorMap($rows, $professionalsByLegacy->all());
+    }
+
+    /**
+     * Uma agenda pode ter recebido mais de um médico em 24 meses. Sem ORDER BY
+     * o `distinct` devolve linhas em ordem arbitrária e o mapa ficava com o
+     * último lido, jogando todas as janelas no médico errado. Nesse caso a
+     * agenda fica sem vínculo e é reportada para a recepção.
+     *
+     * @param  iterable<object{agenda_id: mixed, medico_agenda: mixed}>  $rows
+     * @param  array<string, string>  $professionalsByLegacy
+     * @return array<string, string>
+     */
+    private function buildAgendaDoctorMap(iterable $rows, array $professionalsByLegacy): array
+    {
+        $byAgenda = [];
 
         foreach ($rows as $row) {
-            $professionalId = $professionalsByLegacy[(string) $row->medico_agenda] ?? null;
+            $agendaId = (string) $row->agenda_id;
 
-            if ($professionalId !== null) {
-                $map[(string) $row->agenda_id] = $professionalId;
+            if ($agendaId !== '') {
+                $byAgenda[$agendaId][] = (string) $row->medico_agenda;
+            }
+        }
+
+        ksort($byAgenda);
+        $map = [];
+
+        foreach ($byAgenda as $agendaId => $legacyDoctorIds) {
+            $professionalIds = [];
+
+            foreach ($legacyDoctorIds as $legacyDoctorId) {
+                $professionalId = $professionalsByLegacy[$legacyDoctorId] ?? null;
+
+                if ($professionalId !== null) {
+                    $professionalIds[$professionalId] = true;
+                }
+            }
+
+            if (count($professionalIds) === 1) {
+                $map[$agendaId] = (string) array_key_first($professionalIds);
+            } elseif (count($professionalIds) > 1) {
+                $this->agendaConflicts[] = (string) $agendaId;
             }
         }
 
         return $map;
-    }
-
-    /**
-     * P2/P12 — remove os profissionais criados por APELIDO na 1ª versão do seed
-     * (nome vindo da grade, sem `legacy_id`) e a agenda deles, que agora está
-     * duplicada com o médico real (`--source=appointments`). Só remove quando
-     * NENHUM atendimento usa uma oferta dele — histórico nunca é perdido.
-     *
-     * @return array<string, int>
-     */
-    private function pruneNicknames(): array
-    {
-        $result = [
-            'apelidos_removidos' => 0,
-            'apelidos_preservados_com_atendimento' => 0,
-            'ofertas_removidas' => 0,
-        ];
-
-        if (! (bool) $this->option('prune-nicknames')) {
-            return ['prune_nicknames' => 0];
-        }
-
-        foreach (Professional::query()->whereNull('legacy_id')->get() as $nickname) {
-            $offeringIds = ServiceOffering::query()->where('professional_id', $nickname->id)->pluck('id');
-
-            if ($offeringIds->isNotEmpty() && Appointment::query()->whereIn('service_offering_id', $offeringIds)->exists()) {
-                $result['apelidos_preservados_com_atendimento']++;
-
-                continue;
-            }
-
-            if ($offeringIds->isNotEmpty()) {
-                // schedule_conflicts é restrictOnDelete: precisa sair antes.
-                ScheduleConflict::query()->whereIn('service_offering_id', $offeringIds)->delete();
-                ScheduleWindow::query()->whereIn('service_offering_id', $offeringIds)->delete();
-                ServiceOffering::query()->whereIn('id', $offeringIds)->delete();
-                $result['ofertas_removidas'] += $offeringIds->count();
-            }
-
-            CatalogLink::query()->where('professional_id', $nickname->id)->delete();
-            $nickname->delete();
-
-            $result['apelidos_removidos']++;
-        }
-
-        return $result;
     }
 
     private function resolveProcedure(string $value): Procedure

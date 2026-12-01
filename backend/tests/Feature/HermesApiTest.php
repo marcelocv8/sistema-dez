@@ -102,7 +102,10 @@ class HermesApiTest extends TestCase
 
         MtAso::factory()->emitted()->create(['type' => AsoType::Periodico, 'expires_at' => now()->addDays(20)->toDateString()]);
 
-        $production = $this->withToken($plaintext)->getJson('/api/v1/agents/production')->assertOk()->json('data');
+        $production = $this->withToken($plaintext)
+            ->getJson('/api/v1/agents/production?from=2026-09-01&to=2026-09-30')
+            ->assertOk()
+            ->json('data');
         $this->assertSame('180.00', $production['revenue']);
         $this->assertNotEmpty($production['production_by_doctor']);
 
