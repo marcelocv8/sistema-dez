@@ -4,8 +4,12 @@ namespace App\Console\Commands;
 
 use App\Enums\BookingMode;
 use App\Enums\Modality;
+use App\Models\Appointment;
 use App\Models\CatalogLink;
 use App\Models\Professional;
+use App\Models\QueueEntry;
+use App\Models\ScheduleConflict;
+use App\Models\ScheduleException;
 use App\Models\ScheduleWindow;
 use App\Models\ServiceOffering;
 use App\Services\Stg\LegacyNameNormalizer;
@@ -66,6 +70,7 @@ class MergeNicknameDoctors extends Command
     {
         $merged = 0;
         $kept = 0;
+        $keptWithAppointments = 0;
         $windowsMoved = 0;
         $offersMoved = 0;
         $keptNames = [];
@@ -88,7 +93,21 @@ class MergeNicknameDoctors extends Command
                 ScheduleWindow::query()->withTrashed()->where('service_offering_id', $offering->id)->restore();
             }
 
-            // 2. tenta identificar o médico real pelo nome
+            // 2. consulta/fila em qualquer oferta do apelido: apagar a oferta
+            // deixaria o agendamento orfao (o belongsTo nao usa withTrashed e
+            // a lista da recepcao filtra por serviceOffering). Mantem o apelido
+            // para a recepcao resolver antes de fundir.
+            $offeringIds = $offerings->pluck('id');
+
+            if ($offeringIds->isNotEmpty() && $this->hasAppointmentsOrQueue($offeringIds->all())) {
+                $kept++;
+                $keptWithAppointments++;
+                $keptNames[$nickname->name] = 'oferta com agendamento/fila; não fundido';
+
+                continue;
+            }
+
+            // 3. tenta identificar o médico real pelo nome
             $real = $this->matchRealProfessional((string) $nickname->name);
 
             if (! $real instanceof Professional || $real->id === $nickname->id) {
@@ -98,9 +117,18 @@ class MergeNicknameDoctors extends Command
                 continue;
             }
 
-            // 3. move as janelas para a oferta do médico real
+            // 4. move as janelas, as excecoes e os conflitos para a oferta
+            // do médico real
             foreach ($offerings as $offering) {
                 $target = $this->realOfferingFor($offering, $real);
+
+                ScheduleException::query()
+                    ->where('service_offering_id', $offering->id)
+                    ->update(['service_offering_id' => $target->id]);
+
+                ScheduleConflict::query()
+                    ->where('service_offering_id', $offering->id)
+                    ->update(['service_offering_id' => $target->id]);
 
                 $moved = ScheduleWindow::query()->withTrashed()
                     ->where('service_offering_id', $offering->id)
@@ -124,10 +152,28 @@ class MergeNicknameDoctors extends Command
             'apelidos_encontrados' => $nicknames->count(),
             'fundidos_no_medico_real' => $merged,
             'mantidos_sem_correspondencia' => $kept,
+            'mantidos_com_agendamento' => $keptWithAppointments,
             'ofertas_removidas' => $offersMoved,
             'janelas_movidas' => $windowsMoved,
             'detalhe_mantidos' => $keptNames,
         ];
+    }
+
+    /**
+     * A oferta tem consulta ou fila que passaria a apontar para uma oferta
+     * soft-deleted depois da fusão. Consultas excluídas também contam: o FK
+     * continua existindo e o histórico não pode perder o vínculo.
+     *
+     * @param  list<string>  $offeringIds
+     */
+    private function hasAppointmentsOrQueue(array $offeringIds): bool
+    {
+        return Appointment::query()->withTrashed()
+            ->whereIn('service_offering_id', $offeringIds)
+            ->exists()
+            || QueueEntry::query()
+                ->whereIn('service_offering_id', $offeringIds)
+                ->exists();
     }
 
     /** Oferta do médico real para o mesmo (unidade × procedimento × convênio). */
@@ -157,7 +203,7 @@ class MergeNicknameDoctors extends Command
         }
 
         if (! $link->exists) {
-            $link->fill(['active' => true])->save();
+            $link->fill(['active' => (bool) $offering->active])->save();
         }
 
         return ServiceOffering::query()->create([
@@ -172,7 +218,9 @@ class MergeNicknameDoctors extends Command
             'arrival_block_minutes' => $offering->arrival_block_minutes ?: 60,
             'arrival_block_capacity' => $offering->arrival_block_capacity ?: 3,
             'online_enabled' => false,
-            'active' => true,
+            // A agenda pode ter sido desligada pela clinica; fundir nao pode
+            // reativa-la.
+            'active' => (bool) $offering->active,
         ]);
     }
 
@@ -190,10 +238,20 @@ class MergeNicknameDoctors extends Command
             return null;
         }
 
-        $exact = Professional::query()->where('search_name', $key)->whereNotNull('legacy_id')->first();
+        // search_name nao e unique: dois homonimos nao podem escolher um
+        // arbitrário (a mesma regra vale para os tokens abaixo).
+        $exact = Professional::query()
+            ->where('search_name', $key)
+            ->whereNotNull('legacy_id')
+            ->limit(2)
+            ->get();
 
-        if ($exact instanceof Professional) {
-            return $exact;
+        if ($exact->count() > 1) {
+            return null;
+        }
+
+        if ($exact->count() === 1) {
+            return $exact->first();
         }
 
         $tokens = $this->significantTokens($key);
